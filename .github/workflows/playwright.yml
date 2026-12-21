@@ -15,7 +15,8 @@ concurrency:
 
 jobs:
   playwright:
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: our Playwright version does not support Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
 
