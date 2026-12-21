@@ -1,6 +1,6 @@
 [package]
 name = "trigo-whispr"
-version = "0.9.10"
+version = "0.9.11"
 description = "Trigo Whispr"
 authors = ["cjpais"]
 edition = "2021"
@@ -127,10 +127,8 @@ tauri-plugin-updater = "2.10.1"
 # version wry links against so the COM types are identical.
 webview2-com = "0.38"
 windows = { version = "0.61.3", features = [
-  "Wdk_System_SystemServices",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
-  "Win32_Media_Multimedia",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_DataExchange",
@@ -148,9 +146,6 @@ windows = { version = "0.61.3", features = [
   "Win32_Graphics_Gdi",
   "Win32_UI_WindowsAndMessaging",
 ] }
-# `#[implement]` (COM callbacks of the meeting process loopback) expands to
-# `windows_core::` paths; same version the `windows` crate above re-exports.
-windows-core = "0.61"
 winreg = "0.55"
 
 # Whisper backend per Windows arch. x86_64 ships the Vulkan GPU backend and

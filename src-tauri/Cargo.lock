@@ -7331,7 +7331,7 @@ dependencies = [
 
 [[package]]
 name = "trigo-whispr"
-version = "0.9.10"
+version = "0.9.11"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7399,7 +7399,6 @@ dependencies = [
  "webview2-com",
  "whatlang",
  "windows 0.61.3",
- "windows-core 0.61.2",
  "winreg 0.55.0",
 ]
 

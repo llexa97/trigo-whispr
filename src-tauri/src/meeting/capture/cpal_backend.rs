@@ -1,9 +1,9 @@
 // Adapted from fly-on-the-wall (MIT) — https://github.com/swarnavspujari/fly-on-the-wall/blob/5f6f56d3ed86b835ab2f1598c8ff444ed5d1bd93/crates/fly-audio/src/cpal_backend.rs
 //
-//! The meeting capture engine. cpal opens the microphone (and, on Windows
-//! before build 20348, the endpoint loopback of the default output: an
-//! *input* stream on an *output* device is WASAPI loopback); the Windows
-//! process loopback runs on its own thread (`win_process_loopback`).
+//! The meeting capture engine. cpal opens the microphone and the loopback of
+//! an output device (an *input* stream on an *output* device is WASAPI
+//! loopback on Windows, a Core Audio process tap on macOS). On Windows,
+//! [`endpoint`](super::endpoint) tells which output device to record.
 //!
 //! cpal streams are `!Send`, so one dedicated thread owns them for the whole
 //! session and the [`CaptureSession`] handle only talks to it over channels.
@@ -45,8 +45,13 @@ const MIC_STALL: Duration = Duration::from_secs(3);
 const REOPEN_RETRY: Duration = Duration::from_secs(1);
 /// Header rewrite period, bounding what a crash can lose before repair.
 const FLUSH_EVERY: Duration = Duration::from_secs(5);
-/// Default-device and output-volume polling period.
-const POLL_EVERY: Duration = Duration::from_secs(2);
+/// Device and output-volume polling period. Also how much of a call can be
+/// missed when it moves to another output device.
+const POLL_EVERY: Duration = Duration::from_secs(1);
+/// Delay before trying again to follow a call to an output device that could
+/// not be opened.
+#[cfg(target_os = "windows")]
+const FOLLOW_RETRY: Duration = Duration::from_secs(10);
 /// A system track with nothing but digital silence after this long raises
 /// `SystemAudioSilent`.
 const SILENT_AFTER: Duration = Duration::from_secs(60);
@@ -56,7 +61,7 @@ fn device_name(d: &cpal::Device) -> Option<String> {
 }
 
 fn device_id(d: &cpal::Device) -> Option<String> {
-    d.id().ok().map(|id| id.to_string())
+    d.id().ok().map(|id| id.id().to_string())
 }
 
 /// State shared between the capture thread and the session handle.
@@ -157,20 +162,15 @@ impl CaptureSession for CpalSession {
     }
 }
 
-/// What keeps a source alive: a cpal stream, or the process-loopback thread.
-enum Stream {
-    Cpal(#[allow(dead_code)] cpal::Stream),
-    #[cfg(target_os = "windows")]
-    ProcessLoopback(#[allow(dead_code)] super::win_process_loopback::ProcessLoopback),
-}
-
 /// An open source feeding a track.
 struct Input {
     feed: SourceFeed,
-    _stream: Stream,
-    /// Set when the input follows the system default device: the default's
-    /// ID at open time, compared on every poll to detect a switch.
-    default_id: Option<String>,
+    _stream: cpal::Stream,
+    /// The opened device.
+    device_id: Option<String>,
+    /// The input follows the system default device: compared to `device_id`
+    /// on every poll to detect a switch.
+    follows_default: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,10 +185,11 @@ struct Track {
     input: Option<Input>,
     last_data: Instant,
     next_reopen: Instant,
-    /// Windows: the process-loopback mode failed at runtime; reopen with
-    /// endpoint loopback instead.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    process_loopback_failed: bool,
+    /// System track: follows the output device of the call.
+    #[cfg(target_os = "windows")]
+    follower: super::endpoint::EndpointFollower,
+    #[cfg(target_os = "windows")]
+    next_follow: Instant,
     /// Xruns of the inputs already detached, so `finish` reports the
     /// track's total across reopens.
     xruns: u64,
@@ -203,7 +204,10 @@ impl Track {
             input: None,
             last_data: now,
             next_reopen: now,
-            process_loopback_failed: false,
+            #[cfg(target_os = "windows")]
+            follower: Default::default(),
+            #[cfg(target_os = "windows")]
+            next_follow: now,
             xruns: 0,
         };
         track.attach(input);
@@ -262,10 +266,6 @@ impl Track {
 
         if let Some(input) = &self.input {
             if input.feed.stats.failed.load(Ordering::Relaxed) {
-                #[cfg(target_os = "windows")]
-                if matches!(input._stream, Stream::ProcessLoopback(_)) {
-                    self.process_loopback_failed = true;
-                }
                 self.detach("stream error", shared);
             } else if self.kind == TrackKind::Mic && now - self.last_data > MIC_STALL {
                 self.detach("no data", shared);
@@ -275,12 +275,10 @@ impl Track {
         if self.input.is_none() && now >= self.next_reopen {
             let reopened = match self.kind {
                 TrackKind::Mic => open_mic(host, cfg.mic_device.as_deref()),
-                TrackKind::System => {
-                    open_system(host, self.process_loopback_failed).map(|(input, mode)| {
-                        *shared.system_mode.lock().unwrap() = Some(mode);
-                        input
-                    })
-                }
+                TrackKind::System => open_system(host).map(|(input, mode)| {
+                    *shared.system_mode.lock().unwrap() = Some(mode);
+                    input
+                }),
             };
             match reopened {
                 Ok(input) => {
@@ -308,7 +306,12 @@ impl Track {
 
     /// Reopen the input if it follows the default device and that changed.
     fn check_default_device(&mut self, host: &cpal::Host, shared: &Shared) {
-        let Some(opened) = self.input.as_ref().and_then(|i| i.default_id.clone()) else {
+        let Some(opened) = self
+            .input
+            .as_ref()
+            .filter(|i| i.follows_default)
+            .and_then(|i| i.device_id.clone())
+        else {
             return;
         };
         let current = match self.kind {
@@ -318,6 +321,42 @@ impl Track {
         .and_then(|d| device_id(&d));
         if current.is_some_and(|c| c != opened) {
             self.detach("default device changed", shared);
+        }
+    }
+
+    /// Move the system track to the output device the call plays on. The old
+    /// stream is only dropped once the new one runs.
+    #[cfg(target_os = "windows")]
+    fn follow_endpoint(&mut self, host: &cpal::Host, scratch: &mut Vec<f32>) {
+        let Some(current) = self.input.as_ref().and_then(|i| i.device_id.clone()) else {
+            return;
+        };
+        if Instant::now() < self.next_follow {
+            return;
+        }
+        let endpoints = match super::endpoint::list() {
+            Ok(endpoints) => endpoints,
+            Err(e) => {
+                log::debug!("meeting capture: cannot list the output devices: {e:#}");
+                return;
+            }
+        };
+        let default = host.default_output_device().and_then(|d| device_id(&d));
+        let Some(target) = self.follower.poll(&endpoints, default.as_deref(), &current) else {
+            return;
+        };
+        match open_endpoint_loopback(host, &target) {
+            Ok(input) => {
+                self.drain(scratch);
+                if let Some(old) = self.input.take() {
+                    self.xruns += old.feed.stats.xruns.load(Ordering::Relaxed);
+                }
+                self.attach(input);
+            }
+            Err(e) => {
+                log::warn!("meeting capture: cannot follow the sound to another device: {e}");
+                self.next_follow = Instant::now() + FOLLOW_RETRY;
+            }
         }
     }
 }
@@ -417,51 +456,52 @@ fn open_mic(host: &cpal::Host, name: Option<&str>) -> std::result::Result<Input,
     let (stream, feed) = build_input(&device, config, "microphone")?;
     Ok(Input {
         feed,
-        _stream: Stream::Cpal(stream),
-        default_id: if follows_default {
-            device_id(&device)
-        } else {
-            None
-        },
+        _stream: stream,
+        device_id: device_id(&device),
+        follows_default,
     })
 }
 
-/// Open the system-audio source with the best mode this platform offers.
-#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-fn open_system(
-    host: &cpal::Host,
-    process_loopback_failed: bool,
-) -> std::result::Result<(Input, SystemCaptureMode), String> {
+/// Open the system-audio source this platform offers.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos")),
+    allow(unused_variables)
+)]
+fn open_system(host: &cpal::Host) -> std::result::Result<(Input, SystemCaptureMode), String> {
     #[cfg(target_os = "windows")]
     {
-        use super::win_process_loopback as process;
-        if !process_loopback_failed && process::supported() {
-            let (tap, feed) = source::channel(process::CHANNELS, process::SAMPLE_RATE);
-            match process::ProcessLoopback::start(tap) {
-                Ok(capture) => {
-                    return Ok((
-                        Input {
-                            feed,
-                            _stream: Stream::ProcessLoopback(capture),
-                            default_id: None,
-                        },
-                        SystemCaptureMode::ProcessLoopback,
-                    ));
-                }
-                Err(e) => log::warn!(
-                    "meeting capture: process loopback unavailable ({e}), \
-                     falling back to endpoint loopback"
-                ),
+        let default = host.default_output_device().and_then(|d| device_id(&d));
+        let endpoints = super::endpoint::list().unwrap_or_else(|e| {
+            log::warn!("meeting capture: cannot tell which output device is in use: {e:#}");
+            Vec::new()
+        });
+        let target = super::endpoint::preferred(&endpoints, default.as_deref(), None)
+            .ok_or("no default output device")?;
+        let opened = open_endpoint_loopback(host, target).or_else(|e| match default.as_deref() {
+            Some(default) if default != target => {
+                log::warn!("meeting capture: {e}; recording the default output device");
+                open_endpoint_loopback(host, default)
             }
-        }
-        open_endpoint_loopback(host).map(|input| (input, SystemCaptureMode::EndpointLoopback))
+            _ => Err(e),
+        });
+        opened.map(|input| (input, SystemCaptureMode::EndpointLoopback))
     }
     #[cfg(target_os = "macos")]
     {
         if !super::system_capture_supported() {
             return Err("system audio capture requires macOS 14.6 or later".into());
         }
-        open_endpoint_loopback(host).map(|input| (input, SystemCaptureMode::CoreAudioTap))
+        let device = host
+            .default_output_device()
+            .ok_or("no default output device")?;
+        // CPAL chooses ordinary microphone input for duplex devices instead of
+        // creating a process tap. Never silently label that as system audio.
+        if device.supports_input() {
+            return Err(
+                "system audio loopback requires an output-only device; select the Mac speakers or an output-only device in Sound settings".into(),
+            );
+        }
+        open_loopback(&device, true).map(|input| (input, SystemCaptureMode::CoreAudioTap))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -469,37 +509,42 @@ fn open_system(
     }
 }
 
-/// Loopback of the default output: WASAPI on Windows, Core Audio process tap
-/// on macOS 14.6+. Includes Trigo Whispr's own sounds. CPAL owns and destroys
-/// the private tap/aggregate device when the stream is dropped.
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn open_endpoint_loopback(host: &cpal::Host) -> std::result::Result<Input, String> {
+/// Loopback of the output device `id`. Never opened as "the default device":
+/// cpal would end the stream when the default changes, call or no call.
+#[cfg(target_os = "windows")]
+fn open_endpoint_loopback(host: &cpal::Host, id: &str) -> std::result::Result<Input, String> {
     let device = host
-        .default_output_device()
-        .ok_or("no default output device")?;
-    // CPAL chooses ordinary microphone input for duplex devices instead of
-    // creating a process tap. Never silently label that as system audio.
-    #[cfg(target_os = "macos")]
-    if device.supports_input() {
-        return Err(
-            "system audio loopback requires an output-only device; select the Mac speakers or an output-only device in Sound settings".into(),
-        );
-    }
+        .output_devices()
+        .map_err(|e| format!("list output devices: {e}"))?
+        .find(|d| device_id(d).as_deref() == Some(id))
+        .ok_or_else(|| format!("output device {id} not found"))?;
+    open_loopback(&device, false)
+}
+
+/// Loopback of an output device: WASAPI on Windows, Core Audio process tap on
+/// macOS 14.6+. Includes Trigo Whispr's own sounds. CPAL owns and destroys the
+/// private tap/aggregate device when the stream is dropped.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn open_loopback(
+    device: &cpal::Device,
+    follows_default: bool,
+) -> std::result::Result<Input, String> {
     // Loopback uses the output device's render format for an input stream.
     let config = device
         .default_output_config()
         .map_err(|e| format!("output config: {e}"))?;
     log::info!(
         "meeting capture: endpoint loopback of '{}' ({} ch, {} Hz)",
-        device_name(&device).unwrap_or_default(),
+        device_name(device).unwrap_or_default(),
         config.channels(),
         config.sample_rate()
     );
-    let (stream, feed) = build_input(&device, config, "loopback")?;
+    let (stream, feed) = build_input(device, config, "loopback")?;
     Ok(Input {
         feed,
-        _stream: Stream::Cpal(stream),
-        default_id: device_id(&device),
+        _stream: stream,
+        device_id: device_id(device),
+        follows_default,
     })
 }
 
@@ -593,7 +638,7 @@ fn capture_thread(
 
     // --- system track (best effort; the degradation is reported) ---
     let system = if cfg.capture_system {
-        match open_system(&host, false) {
+        match open_system(&host) {
             Ok((input, mode)) => {
                 log::info!("meeting capture: system audio via {mode:?}");
                 *shared.system_mode.lock().unwrap() = Some(mode);
@@ -642,12 +687,15 @@ fn capture_thread(
             last_poll = Instant::now();
             for track in &mut tracks {
                 track.check_default_device(&host, &shared);
-            }
-            #[cfg(target_os = "windows")]
-            if cfg.capture_system {
-                shared
-                    .output_muted
-                    .store(super::win_volume::output_muted(), Ordering::Relaxed);
+                #[cfg(target_os = "windows")]
+                if track.kind == TrackKind::System {
+                    track.follow_endpoint(&host, &mut scratch);
+                    let endpoint = track.input.as_ref().and_then(|i| i.device_id.as_deref());
+                    shared.output_muted.store(
+                        endpoint.is_some_and(super::win_volume::output_muted),
+                        Ordering::Relaxed,
+                    );
+                }
             }
         }
 

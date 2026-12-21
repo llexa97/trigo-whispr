@@ -1572,7 +1572,7 @@ export type CaptureWarning =
  */
 "system_audio_silent" | 
 /**
- * The default output is muted or at 0 %, so loopback may record silence.
+ * The recorded output is muted or at 0 %, so loopback may record silence.
  */
 "output_muted" | 
 /**
@@ -2156,13 +2156,13 @@ export type SystemAudioCaptureSupport = { supported: boolean; reason: SystemAudi
  */
 export type SystemCaptureMode = 
 /**
- * Windows 10 build 20348+ / Windows 11: every process except Trigo
- * Whispr's own tree (its feedback sounds stay out of the recording);
- * follows default-output changes by itself.
+ * Windows 11, up to version 0.9.10: every process except Trigo Whispr.
+ * No longer used, as it misses the voices of Teams calls; kept to read
+ * the manifests of older meetings.
  */
 "process_loopback" | 
 /**
- * Older Windows: loopback of the default output endpoint (includes
+ * Windows: loopback of the output device the call plays on (includes
  * Trigo Whispr's own sounds).
  */
 "endpoint_loopback" | 

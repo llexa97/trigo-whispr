@@ -48,8 +48,8 @@ fn get_sound_base_dir(settings: &AppSettings) -> tauri::path::BaseDirectory {
     }
 }
 
-/// In endpoint loopback mode the meeting's system track records everything
-/// we play, so dictation sounds are skipped while a meeting is recorded.
+/// The meeting's system track records everything we play, so dictation sounds
+/// are skipped while a meeting is recorded.
 fn meeting_captures_feedback(app: &AppHandle) -> bool {
     app.try_state::<Arc<MeetingManager>>()
         .is_some_and(|m| m.suppress_feedback_sounds())
