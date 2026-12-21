@@ -23,6 +23,26 @@ pub use crate::managers::meeting::folder::{
     TRANSCRIPT_JSON_FILE as TRANSCRIPT_JSON, TRANSCRIPT_MD_FILE as TRANSCRIPT_MD,
 };
 
+/// Consecutive segments without a word that mean the model got stuck.
+const STUCK_SEGMENTS: usize = 3;
+
+fn has_words(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
+/// Whether the model lost the speech of a chunk: on some audio, Whisper writes
+/// "..." every two seconds instead of the words.
+pub fn is_stuck(transcript: &Transcript) -> bool {
+    if transcript.text.trim().is_empty() {
+        return false;
+    }
+    !has_words(&transcript.text)
+        || transcript
+            .segments
+            .split(|s| has_words(&s.text))
+            .any(|wordless| wordless.len() >= STUCK_SEGMENTS)
+}
+
 /// One word, in milliseconds from the start of its track.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimedWord {
@@ -75,7 +95,7 @@ impl TrackTranscript {
         }
         let segments_before = self.segments.len();
         for segment in &transcript.segments {
-            if segment.text.trim().is_empty() {
+            if !has_words(&segment.text) {
                 continue;
             }
             let (start_ms, end_ms) = shift(segment.t0_ms, segment.t1_ms);
@@ -86,7 +106,7 @@ impl TrackTranscript {
             });
         }
         // An untimed transcript still belongs to its chunk.
-        if self.segments.len() == segments_before && !transcript.text.trim().is_empty() {
+        if self.segments.len() == segments_before && has_words(&transcript.text) {
             self.segments.push(TimedSegment {
                 text: transcript.text.clone(),
                 start_ms: offset_ms,
@@ -289,13 +309,14 @@ fn group(mut pieces: Vec<Piece>) -> Vec<MeetingSegment> {
     renumber(segments)
 }
 
-/// Drops empty segments and numbers the rest in order.
+/// Drops the segments without any word (such as the punctuation left once an
+/// echo is removed) and numbers the rest in order.
 /// People (diarized speakers) are numbered by first appearance among the
 /// segments kept, so none is skipped.
 pub fn renumber(segments: Vec<MeetingSegment>) -> Vec<MeetingSegment> {
     let kept: Vec<MeetingSegment> = segments
         .into_iter()
-        .filter(|s| !s.text.is_empty())
+        .filter(|s| has_words(&s.text))
         .collect();
     let mut speaker_ids: Vec<Option<u32>> = kept.iter().map(|s| s.speaker_id).collect();
     renumber_by_appearance(&mut speaker_ids);
@@ -861,5 +882,53 @@ mod tests {
     fn timestamps_format_as_hh_mm_ss() {
         assert_eq!(format_timestamp(0), "00:00:00");
         assert_eq!(format_timestamp(3_723_999), "01:02:03");
+    }
+
+    fn spoken(texts: &[&str]) -> Transcript {
+        let segments = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Segment {
+                text: text.to_string(),
+                t0_ms: i as i64 * 2_000,
+                t1_ms: i as i64 * 2_000 + 2_000,
+                ..Default::default()
+            })
+            .collect();
+        transcript(segments, Vec::new())
+    }
+
+    #[test]
+    fn a_transcript_of_dots_is_stuck() {
+        assert!(is_stuck(&spoken(&["..."])));
+        assert!(is_stuck(&spoken(&["...", "...", "...", "Bonjour."])));
+        // A trailing sentence, a hesitation, or silence are not.
+        assert!(!is_stuck(&spoken(&["...", "Bonjour...", "..."])));
+        assert!(!is_stuck(&spoken(&["はい。"])));
+        assert!(!is_stuck(&Transcript::default()));
+    }
+
+    #[test]
+    fn segments_without_words_are_dropped() {
+        let mut mic = TrackTranscript::default();
+        mic.push_chunk(&spoken(&["...", "Bonjour.", "..."]), 0, 6_000);
+        let merged = merge_tracks(Some(&mic), None, &CrosstalkOptions::default());
+        assert_eq!(
+            summary(&merged),
+            vec![(Speaker::MicOnly, 2_000, "Bonjour.")]
+        );
+    }
+
+    #[test]
+    fn punctuation_left_by_a_removed_echo_is_dropped() {
+        let far = vec![tw("Ça", 0, 200), tw("va", 250, 400)];
+        let mut near = far.clone();
+        near.push(tw("?", 400, 450));
+        let merged = merge_tracks(
+            Some(&track_of_words(near)),
+            Some(&track_of_words(far)),
+            &CrosstalkOptions::default(),
+        );
+        assert_eq!(summary(&merged), vec![(Speaker::Others, 0, "Ça va")]);
     }
 }

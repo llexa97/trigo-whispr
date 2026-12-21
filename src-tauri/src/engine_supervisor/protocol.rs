@@ -280,6 +280,29 @@ mod tests {
         assert_eq!(got, pcm);
     }
 
+    /// The background transcription's second try relies on these reaching the
+    /// worker.
+    #[test]
+    fn whisper_options_reach_the_worker() {
+        use transcribe_cpp::{RunExtension, WhisperRunOptions};
+        let family = RunExtension::Whisper(WhisperRunOptions {
+            temperature: Some(0.6),
+            seed: Some(1),
+            ..Default::default()
+        });
+        let options = RunOptions {
+            family: Some(family.clone()),
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        write_message(&mut buf, &Request::Run { options }, None).unwrap();
+        let (req, _): (Request, Vec<f32>) = read_message(&mut buf.as_slice()).unwrap().unwrap();
+        let Request::Run { options } = req else {
+            panic!("another request came out");
+        };
+        assert_eq!(options.family, Some(family));
+    }
+
     #[test]
     fn clean_eof_is_none() {
         let empty: &[u8] = &[];
