@@ -1,5 +1,7 @@
-//! Windows backend of [`MicUsageProbe`]: reads the privacy registry Windows
-//! keeps for the "microphone in use" taskbar indicator.
+//! Windows backend of [`MicUsageProbe`]. It merges two sources, as neither is
+//! enough alone: the running capture sessions
+//! ([`windows_sessions`](super::windows_sessions)) and the privacy registry
+//! described here, where some PCs record no usage times at all.
 //!
 //! ```text
 //! HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\
@@ -18,7 +20,8 @@
 //! A reading the probe cannot trust (an enumeration or access error, a value
 //! of the wrong type, a used entry without a stop time) fails the whole poll
 //! instead of dropping the entry: the service then skips that tick, so a
-//! registry hiccup neither starts nor ends a meeting.
+//! hiccup neither starts nor ends a meeting. Only a source that never worked
+//! on this PC is left out (see [`Source`]).
 //!
 //! Only HKCU is read: until the per-machine keys (HKLM) are shown to matter,
 //! they would only add entries no process check covers.
@@ -27,6 +30,8 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use super::MicUser;
+use anyhow::Result;
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 
@@ -154,28 +159,68 @@ fn scan<K: ConsentKey>(microphone: &K) -> io::Result<InUse> {
     })
 }
 
+/// One of the probe's two sources, and whether it ever gave a reading.
+///
+/// A source that never worked on this PC is left out, so the other one is
+/// enough. Once it worked, a failure means "unknown" and fails the poll: the
+/// app it saw must not look like it released the microphone.
+#[derive(Debug, Default)]
+struct Source {
+    worked: bool,
+}
+
+impl Source {
+    fn settle(&mut self, reading: Result<Vec<MicUser>>) -> Result<Reading> {
+        match reading {
+            Ok(users) => {
+                self.worked = true;
+                Ok(Reading::Users(users))
+            }
+            Err(e) if self.worked => Err(e),
+            Err(e) => Ok(Reading::Unavailable(e)),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Reading {
+    Users(Vec<MicUser>),
+    Unavailable(anyhow::Error),
+}
+
+/// The apps either source sees, each `app_id` once. Fails when neither
+/// source is available.
+fn merge(registry: Reading, sessions: Reading) -> Result<Vec<MicUser>> {
+    let mut users = match (registry, sessions) {
+        (Reading::Users(mut users), Reading::Users(more)) => {
+            users.extend(more);
+            users
+        }
+        (Reading::Users(users), Reading::Unavailable(e))
+        | (Reading::Unavailable(e), Reading::Users(users)) => {
+            log::trace!("Microphone usage source unavailable: {e:#}");
+            users
+        }
+        (Reading::Unavailable(registry), Reading::Unavailable(sessions)) => {
+            anyhow::bail!("{registry:#}; {sessions:#}")
+        }
+    };
+    let mut seen = HashSet::new();
+    users.retain(|user| seen.insert(user.app_id.clone()));
+    Ok(users)
+}
+
 #[cfg(windows)]
 pub use probe::WindowsMicProbe;
 
 #[cfg(windows)]
 mod probe {
     use super::*;
+    use crate::meeting::detection::windows_sessions::{capturing_pids, running_processes};
     use crate::meeting::detection::MicUsageProbe;
-    use anyhow::{Context, Result};
-    use log::warn;
-    use std::collections::{HashMap, HashSet};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
+    use anyhow::Context;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
     use winreg::RegKey;
-
-    /// The consent store could not be opened: logged once per run, as a
-    /// probe is built again for every `supported()` check.
-    static UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
 
     fn open_store() -> io::Result<RegKey> {
         RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(MICROPHONE_KEY, KEY_READ)
@@ -185,36 +230,86 @@ mod probe {
         /// Handle on the consent store; dropped after a failed read so the
         /// next poll reopens it (the key may have been deleted and recreated).
         microphone: Option<RegKey>,
-        /// The consent store could be opened when the probe was built.
-        supported: bool,
+        registry: Source,
+        sessions: Source,
         /// Lowercase name of our own executable, never reported.
         own_exe: Option<String>,
     }
 
     impl WindowsMicProbe {
         pub fn new() -> Self {
-            let microphone = match open_store() {
-                Ok(key) => Some(key),
-                Err(e) => {
-                    if !UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
-                        warn!("Meeting detection unavailable: cannot read the microphone consent store: {e}");
-                    }
-                    None
-                }
-            };
             let own_exe = std::env::current_exe().ok().and_then(|p| {
                 p.file_name()
                     .map(|name| name.to_string_lossy().to_lowercase())
             });
             Self {
-                supported: microphone.is_some(),
-                microphone,
+                microphone: None,
+                registry: Source::default(),
+                sessions: Source::default(),
                 own_exe,
             }
         }
 
         fn is_own(&self, user: &MicUser) -> bool {
             self.own_exe.as_deref() == Some(user.app_id.as_str())
+        }
+
+        /// The apps the consent store marks as using the microphone.
+        fn registry_users(&mut self) -> Result<Vec<MicUser>> {
+            let microphone = match self.microphone.take() {
+                Some(key) => key,
+                None => open_store().context("cannot open the microphone consent store")?,
+            };
+            let in_use = scan(&microphone).context("cannot read the microphone consent store")?;
+            self.microphone = Some(microphone);
+
+            let mut users: Vec<MicUser> = in_use.packaged.into_iter().map(MicUser::new).collect();
+            let non_packaged: Vec<MicUser> = in_use
+                .non_packaged
+                .iter()
+                .filter_map(|name| non_packaged_user(name))
+                .filter(|user| !self.is_own(user))
+                .collect();
+
+            // Guard against a value left at "in use" by a crashed app; only
+            // pays for a process snapshot when there is a candidate.
+            if !non_packaged.is_empty() {
+                match running_processes() {
+                    Ok(processes) => {
+                        for mut user in non_packaged {
+                            match processes.pid_of(&user.app_id) {
+                                Some(pid) => {
+                                    user.pid = Some(pid);
+                                    users.push(user);
+                                }
+                                None => {
+                                    log::trace!(
+                                        "Ignoring stale microphone use by {} (not running)",
+                                        user.app_id
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    // Without the check, trust the registry.
+                    Err(e) => {
+                        log::debug!("Process snapshot failed, skipping the stale check: {e}");
+                        users.extend(non_packaged);
+                    }
+                }
+            }
+            Ok(users)
+        }
+
+        /// The apps with a running capture stream.
+        fn session_users(&self) -> Result<Vec<MicUser>> {
+            let pids = capturing_pids()?;
+            if pids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut users = running_processes()?.mic_users(&pids);
+            users.retain(|user| !self.is_own(user));
+            Ok(users)
         }
     }
 
@@ -238,99 +333,20 @@ mod probe {
         }
     }
 
-    /// Lowercase executable name → a PID, for every running process.
-    fn running_processes() -> Result<HashMap<String, u32>> {
-        struct Snapshot(HANDLE);
-        impl Drop for Snapshot {
-            fn drop(&mut self) {
-                // SAFETY: the handle came from CreateToolhelp32Snapshot and is
-                // closed only here.
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-
-        // SAFETY: plain Win32 calls on a snapshot handle we own, with a
-        // properly sized PROCESSENTRY32W.
-        unsafe {
-            let snapshot = Snapshot(
-                CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-                    .context("CreateToolhelp32Snapshot failed")?,
-            );
-            let mut entry = PROCESSENTRY32W {
-                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-                ..Default::default()
-            };
-            let mut processes = HashMap::new();
-            let mut more = Process32FirstW(snapshot.0, &mut entry).is_ok();
-            while more {
-                let len = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
-                processes.entry(name).or_insert(entry.th32ProcessID);
-                more = Process32NextW(snapshot.0, &mut entry).is_ok();
-            }
-            Ok(processes)
-        }
-    }
-
     impl MicUsageProbe for WindowsMicProbe {
         fn active_mic_users(&mut self) -> Result<Vec<MicUser>> {
-            let microphone = match self.microphone.take() {
-                Some(key) => key,
-                None => open_store().context("cannot open the microphone consent store")?,
-            };
-            let in_use = scan(&microphone).context("cannot read the microphone consent store")?;
-            self.microphone = Some(microphone);
-
-            let mut users: Vec<MicUser> = in_use.packaged.into_iter().map(MicUser::new).collect();
-            let non_packaged: Vec<MicUser> = in_use
-                .non_packaged
-                .iter()
-                .filter_map(|name| non_packaged_user(name))
-                .filter(|user| !self.is_own(user))
-                .collect();
-
-            // Guard against a value left at "in use" by a crashed app; only
-            // pays for a process snapshot when there is a candidate.
-            if !non_packaged.is_empty() {
-                match running_processes() {
-                    Ok(processes) => {
-                        for mut user in non_packaged {
-                            match processes.get(&user.app_id) {
-                                Some(&pid) => {
-                                    user.pid = Some(pid);
-                                    users.push(user);
-                                }
-                                None => {
-                                    log::trace!(
-                                        "Ignoring stale microphone use by {} (not running)",
-                                        user.app_id
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    // Without the check, trust the registry.
-                    Err(e) => {
-                        log::debug!("Process snapshot failed, skipping the stale check: {e}");
-                        users.extend(non_packaged);
-                    }
-                }
-            }
-
-            // The same exe can be listed under several install paths.
-            let mut seen = HashSet::new();
-            users.retain(|user| seen.insert(user.app_id.clone()));
-            Ok(users)
+            let registry = self.registry_users();
+            let sessions = self.session_users();
+            // Both settled before either failure is returned, so each keeps
+            // track of what it can do.
+            let registry = self.registry.settle(registry);
+            let sessions = self.sessions.settle(sessions);
+            merge(registry?, sessions?)
         }
 
+        /// Every supported Windows has audio sessions.
         fn supported(&self) -> bool {
-            self.supported
+            true
         }
     }
 }
@@ -403,7 +419,7 @@ mod tests {
     }
 
     /// A stored value, or the error reading it gives.
-    type Value = Result<u64, fn() -> io::Error>;
+    type Value = std::result::Result<u64, fn() -> io::Error>;
 
     fn key_deleted() -> io::Error {
         io::Error::from_raw_os_error(ERROR_KEY_DELETED)
@@ -591,5 +607,60 @@ mod tests {
         // Never used.
         assert!(!in_use(0, 0));
         assert!(!in_use(0, 133_000_000_000_000_000));
+    }
+
+    fn users(ids: &[&str]) -> Vec<MicUser> {
+        ids.iter().copied().map(MicUser::new).collect()
+    }
+
+    fn ids(users: Vec<MicUser>) -> Vec<String> {
+        users.into_iter().map(|u| u.app_id).collect()
+    }
+
+    #[test]
+    fn a_call_only_the_sessions_see_is_reported() {
+        // The consent store is readable but records no usage times.
+        let microphone = store(vec![(
+            "MSTeams_8wekyb3d8bbwe",
+            Child::Key(FakeKey::default()),
+        )]);
+        assert_eq!(scan(&microphone).unwrap(), InUse::default());
+        let merged = merge(
+            Reading::Users(Vec::new()),
+            Reading::Users(users(&["ms-teams.exe"])),
+        );
+        assert_eq!(ids(merged.unwrap()), ["ms-teams.exe"]);
+    }
+
+    #[test]
+    fn both_sources_are_merged_without_duplicates() {
+        let merged = merge(
+            Reading::Users(users(&["zoom.exe", "slack.exe"])),
+            Reading::Users(users(&["zoom.exe", "ms-teams.exe"])),
+        );
+        assert_eq!(
+            ids(merged.unwrap()),
+            ["zoom.exe", "slack.exe", "ms-teams.exe"]
+        );
+    }
+
+    #[test]
+    fn a_source_that_never_worked_does_not_block_the_other() {
+        let mut source = Source::default();
+        let reading = source.settle(Err(denied().into())).unwrap();
+        let merged = merge(reading, Reading::Users(users(&["ms-teams.exe"])));
+        assert_eq!(ids(merged.unwrap()), ["ms-teams.exe"]);
+        // Neither source: unknown, not "nobody".
+        let registry = Source::default().settle(Err(denied().into())).unwrap();
+        let sessions = Source::default().settle(Err(denied().into())).unwrap();
+        assert!(merge(registry, sessions).is_err());
+    }
+
+    #[test]
+    fn a_source_that_worked_fails_the_poll_when_it_breaks() {
+        // Otherwise the app it saw would look like it left the call.
+        let mut source = Source::default();
+        source.settle(Ok(users(&["ms-teams.exe"]))).unwrap();
+        assert!(source.settle(Err(denied().into())).is_err());
     }
 }

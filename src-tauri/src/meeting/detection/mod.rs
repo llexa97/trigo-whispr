@@ -12,6 +12,7 @@ pub mod engine;
 pub mod prompt;
 pub mod service;
 pub mod windows;
+pub mod windows_sessions;
 
 use anyhow::Result;
 use std::path::PathBuf;
