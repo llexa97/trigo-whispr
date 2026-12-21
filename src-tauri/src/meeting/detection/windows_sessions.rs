@@ -1,5 +1,7 @@
 //! Second source of the Windows probe: the audio sessions capturing from a
-//! microphone, as the Windows audio engine (WASAPI) lists them.
+//! microphone, as the Windows audio engine (WASAPI) lists them. The capture
+//! also uses the playback sessions to find the output device of a call
+//! (`capture::endpoint`).
 //!
 //! The consent store alone is not enough: on some PCs Windows records no
 //! usage times there at all, so nobody ever looks "in use". The sessions are
@@ -76,7 +78,7 @@ impl Processes {
 }
 
 #[cfg(windows)]
-pub use wasapi::{capturing_pids, running_processes};
+pub use wasapi::{capturing_pids, rendering_sessions, running_processes};
 
 #[cfg(windows)]
 mod wasapi {
@@ -85,11 +87,13 @@ mod wasapi {
     use windows::core::Interface;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Media::Audio::{
-        eCapture, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-        IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+        eCapture, eRender, AudioSessionStateActive, EDataFlow, IAudioSessionControl2,
+        IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+        DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -116,9 +120,28 @@ mod wasapi {
         }
     }
 
+    /// An audio device and the processes with a running stream on it.
+    #[derive(Debug)]
+    pub struct EndpointSessions {
+        /// WASAPI endpoint ID.
+        pub endpoint_id: String,
+        pub pids: Vec<u32>,
+    }
+
     /// PIDs of the processes with a running stream on a microphone (any
     /// active input device, not only the default one).
     pub fn capturing_pids() -> Result<Vec<u32>> {
+        let sessions = active_sessions(eCapture).context("cannot list the capture sessions")?;
+        Ok(sessions.into_iter().flat_map(|s| s.pids).collect())
+    }
+
+    /// The active output devices, with the processes playing on each.
+    pub fn rendering_sessions() -> Result<Vec<EndpointSessions>> {
+        active_sessions(eRender).context("cannot list the playback sessions")
+    }
+
+    /// The active devices of one direction with their running sessions.
+    fn active_sessions(flow: EDataFlow) -> Result<Vec<EndpointSessions>> {
         // Declared first, so dropped after every COM object below.
         let _com = ComGuard::init();
         // SAFETY: plain COM calls on interfaces owned by this function.
@@ -127,38 +150,43 @@ mod wasapi {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .context("cannot create the audio device enumerator")?;
             let devices = enumerator
-                .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
-                .context("cannot list the input devices")?;
+                .EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
+                .context("cannot list the audio devices")?;
             let count = devices
                 .GetCount()
-                .context("cannot count the input devices")?;
+                .context("cannot count the audio devices")?;
 
-            let mut pids = Vec::new();
-            let mut read = 0;
+            let mut endpoints = Vec::new();
             let mut last_error = None;
             for i in 0..count {
                 // One device failing (unplugged meanwhile, faulty driver)
                 // must not hide the others.
-                match devices.Item(i).and_then(|d| device_pids(&d, &mut pids)) {
-                    Ok(()) => read += 1,
+                match devices.Item(i).and_then(|d| device_sessions(&d)) {
+                    Ok(sessions) => endpoints.push(sessions),
                     Err(e) => {
-                        log::trace!("Cannot list the sessions of input device {i}: {e}");
+                        log::trace!("Cannot list the sessions of audio device {i}: {e}");
                         last_error = Some(e);
                     }
                 }
             }
             match last_error {
-                Some(e) if read == 0 => Err(e).context("cannot list the capture sessions"),
-                _ => Ok(pids),
+                Some(e) if endpoints.is_empty() => Err(e.into()),
+                _ => Ok(endpoints),
             }
         }
     }
 
-    /// Adds the PIDs of the sessions capturing from `device` to `pids`.
+    /// The running sessions of `device`.
     ///
     /// # Safety
     /// COM must be usable on the calling thread.
-    unsafe fn device_pids(device: &IMMDevice, pids: &mut Vec<u32>) -> windows::core::Result<()> {
+    unsafe fn device_sessions(device: &IMMDevice) -> windows::core::Result<EndpointSessions> {
+        let raw_id = device.GetId()?;
+        let endpoint_id = raw_id.to_string();
+        CoTaskMemFree(Some(raw_id.as_ptr() as *const _));
+        let endpoint_id = endpoint_id?;
+
+        let mut pids = Vec::new();
         let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
         let sessions = manager.GetSessionEnumerator()?;
         for i in 0..sessions.GetCount()? {
@@ -173,7 +201,7 @@ mod wasapi {
                 pids.push(pid);
             }
         }
-        Ok(())
+        Ok(EndpointSessions { endpoint_id, pids })
     }
 
     pub fn running_processes() -> Result<Processes> {

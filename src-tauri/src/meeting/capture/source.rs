@@ -51,12 +51,6 @@ impl SourceTap {
         self.stats.got_data.store(true, Ordering::Relaxed);
     }
 
-    /// Append `len` samples of silence (a packet flagged silent by WASAPI).
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn push_silence(&mut self, len: usize) {
-        self.push(len, std::iter::repeat_n(0.0, len));
-    }
-
     pub fn stats(&self) -> &Arc<SourceStats> {
         &self.stats
     }

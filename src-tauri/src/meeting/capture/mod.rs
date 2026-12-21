@@ -16,8 +16,8 @@
 //! last flush, and [`repair_wav`] recovers the rest.
 //!
 //! Platforms:
-//! - Windows: microphone + system audio (process loopback excluding Trigo
-//!   Whispr on build 20348+, endpoint loopback of the default output before).
+//! - Windows: microphone + system audio (endpoint loopback of the output
+//!   device the call plays on, see [`endpoint`]).
 //! - macOS 14.6+: microphone + system audio via a Core Audio process tap on
 //!   the default output-only device. Older macOS versions record mic only.
 //! - Linux: unsupported ([`start_capture`] returns [`CaptureError::Unsupported`]).
@@ -31,13 +31,12 @@ use specta::Type;
 // Compiled everywhere so it stays type-checked; Linux never starts it.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod cpal_backend;
+mod endpoint;
 pub mod mix;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod source;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod track;
-#[cfg(target_os = "windows")]
-mod win_process_loopback;
 #[cfg(target_os = "windows")]
 mod win_volume;
 
@@ -101,7 +100,7 @@ pub enum CaptureWarning {
     SystemAudioUnavailable,
     /// The system track has recorded nothing but digital silence for a while.
     SystemAudioSilent,
-    /// The default output is muted or at 0 %, so loopback may record silence.
+    /// The recorded output is muted or at 0 %, so loopback may record silence.
     OutputMuted,
     /// An input device failed or the default device changed; it was reopened
     /// and the gap filled with silence.
@@ -115,11 +114,11 @@ pub enum CaptureWarning {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum SystemCaptureMode {
-    /// Windows 10 build 20348+ / Windows 11: every process except Trigo
-    /// Whispr's own tree (its feedback sounds stay out of the recording);
-    /// follows default-output changes by itself.
+    /// Windows 11, up to version 0.9.10: every process except Trigo Whispr.
+    /// No longer used, as it misses the voices of Teams calls; kept to read
+    /// the manifests of older meetings.
     ProcessLoopback,
-    /// Older Windows: loopback of the default output endpoint (includes
+    /// Windows: loopback of the output device the call plays on (includes
     /// Trigo Whispr's own sounds).
     EndpointLoopback,
     /// macOS 14.6+: Core Audio process tap on the default output device.

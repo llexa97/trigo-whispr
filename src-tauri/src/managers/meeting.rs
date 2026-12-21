@@ -140,8 +140,8 @@ pub struct MeetingManager {
     transcription_listener: Mutex<Option<TranscriptionListener>>,
 }
 
-/// Whether sounds played by this app end up in the system track (the
-/// process loopback excludes our own process tree; the other modes do not).
+/// Whether sounds played by this app end up in the system track (only the
+/// former process loopback mode excluded our own process tree).
 fn captures_own_sounds(mode: SystemCaptureMode) -> bool {
     !matches!(mode, SystemCaptureMode::ProcessLoopback)
 }
@@ -247,7 +247,7 @@ impl MeetingManager {
     }
 
     /// True when dictation feedback sounds would be captured into the system
-    /// track (endpoint loopback mode), so they must not be played.
+    /// track, so they must not be played.
     pub fn suppress_feedback_sounds(&self) -> bool {
         self.suppress_feedback.load(Ordering::SeqCst)
     }
