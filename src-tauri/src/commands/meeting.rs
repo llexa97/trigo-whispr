@@ -362,7 +362,8 @@ pub fn is_meeting_detection_supported() -> bool {
 }
 
 /// Debug: the apps the platform probe sees using the microphone right now.
-#[tauri::command]
+// Off the main thread: it queries the audio service.
+#[tauri::command(async)]
 #[specta::specta]
 pub fn get_mic_usage() -> MicUsageReport {
     detection::mic_usage_report()
