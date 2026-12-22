@@ -1,6 +1,6 @@
 [package]
 name = "trigo-whispr"
-version = "0.9.11"
+version = "0.9.12"
 description = "Trigo Whispr"
 authors = ["cjpais"]
 edition = "2021"

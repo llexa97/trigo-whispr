@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::{AppHandle, Manager};
 use tauri_specta::Event;
-use transcribe_cpp::Transcript;
+use transcribe_cpp::{RunOptions, Transcript};
 
 use super::queue::{JobQueue, RunningJob};
 use super::{
@@ -33,8 +33,8 @@ use crate::meeting::capture::{MIC_FILE_NAME, SYSTEM_FILE_NAME};
 use crate::meeting::crosstalk::CrosstalkOptions;
 use crate::meeting::track::{decode_track, track_samples, SpeechGate, TrackHooks};
 use crate::meeting::transcript::{
-    merge_tracks_with_speakers, renumber, write_transcript_files, MeetingInfo, MeetingSegment,
-    TrackTranscript, TrackTurns, TranscriptFile,
+    is_stuck, merge_tracks_with_speakers, renumber, write_transcript_files, MeetingInfo,
+    MeetingSegment, TrackTranscript, TrackTurns, TranscriptFile,
 };
 use crate::settings::{get_settings, AppSettings};
 
@@ -293,6 +293,43 @@ pub(super) struct BackgroundRun<'a> {
 }
 
 impl BackgroundRun<'_> {
+    /// Decodes one chunk, again if a cancel meant for something else stopped it.
+    fn decode_with(&mut self, pcm: &[f32], options: &RunOptions) -> Result<Transcript> {
+        let mut attempt = 1;
+        loop {
+            let result = self
+                .tm
+                .run_batch(self.mark, pcm.to_vec(), options, self.model_id);
+            match result {
+                // A cancel that could not stop the engine (a dictation was
+                // using it) lands here, once the chunk is decoded.
+                Ok(transcript) => {
+                    self.check_cancelled()?;
+                    return Ok(transcript);
+                }
+                Err(EngineError::Cancelled) => {
+                    let decision = after_cancelled_chunk(
+                        self.cancelled.load(Ordering::Acquire),
+                        self.tm.preemption_count() != self.preemptions,
+                        attempt,
+                    );
+                    match decision {
+                        ChunkRetry::Stop => return Err(EngineError::Cancelled.into()),
+                        ChunkRetry::AfterDictationSwitch => {
+                            info!("Background chunk interrupted by a dictation; decoding it again");
+                        }
+                        ChunkRetry::AfterOtherCancel => {
+                            info!("Background chunk stopped by another cancel; decoding it again");
+                            attempt += 1;
+                        }
+                    }
+                    self.before_chunk()?;
+                }
+                Err(e) => bail!("transcribe-cpp transcription failed: {e}"),
+            }
+        }
+    }
+
     pub fn track(&mut self, path: &Path, settings: &AppSettings) -> Result<TrackTranscript> {
         let backend = settings.vad_backend;
         let app = self.tm.app_handle.clone();
@@ -341,43 +378,22 @@ impl TrackHooks for BackgroundRun<'_> {
         }
     }
 
+    /// Decodes one chunk. The chunk has speech (see [`SpeechGate`]), so a
+    /// transcript without words is decoded again with other settings.
     fn decode(&mut self, pcm: Vec<f32>) -> Result<Transcript> {
-        let mut attempt = 1;
-        loop {
-            let result = self.tm.run_batch(
-                self.mark,
-                pcm.clone(),
-                &self.setup.run_options,
-                self.model_id,
-            );
-            match result {
-                // A cancel that could not stop the engine (a dictation was
-                // using it) lands here, once the chunk is decoded.
-                Ok(transcript) => {
-                    self.check_cancelled()?;
-                    return Ok(transcript);
-                }
-                Err(EngineError::Cancelled) => {
-                    let decision = after_cancelled_chunk(
-                        self.cancelled.load(Ordering::Acquire),
-                        self.tm.preemption_count() != self.preemptions,
-                        attempt,
-                    );
-                    match decision {
-                        ChunkRetry::Stop => return Err(EngineError::Cancelled.into()),
-                        ChunkRetry::AfterDictationSwitch => {
-                            info!("Background chunk interrupted by a dictation; decoding it again");
-                        }
-                        ChunkRetry::AfterOtherCancel => {
-                            info!("Background chunk stopped by another cancel; decoding it again");
-                            attempt += 1;
-                        }
-                    }
-                    self.before_chunk()?;
-                }
-                Err(e) => bail!("transcribe-cpp transcription failed: {e}"),
-            }
+        let setup = self.setup;
+        let transcript = self.decode_with(&pcm, &setup.run_options)?;
+        let Some(retry_options) = setup.stuck_retry.as_ref().filter(|_| is_stuck(&transcript))
+        else {
+            return Ok(transcript);
+        };
+        info!("The model found no words in a chunk with speech; decoding it again");
+        let retry = self.decode_with(&pcm, retry_options)?;
+        if is_stuck(&retry) {
+            warn!("Still no words in a chunk with speech; part of the transcript may be missing");
+            return Ok(transcript);
         }
+        Ok(retry)
     }
 
     fn after_chunk(&mut self, samples: usize) {

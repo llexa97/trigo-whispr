@@ -28,7 +28,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_specta::Event;
-use transcribe_cpp::{Backend, RunOptions, Task, Transcript};
+use transcribe_cpp::{Backend, RunExtension, RunOptions, Task, Transcript, WhisperRunOptions};
 use users::EngineUsers;
 
 mod chunked;
@@ -1306,6 +1306,9 @@ fn finish_text(outcome: RunOutcome, settings: &AppSettings) -> String {
 /// configured on the loaded model, and what post-processing needs to know.
 struct RunSetup {
     run_options: RunOptions,
+    /// Options for a second try when the model wrote no words for a chunk
+    /// with speech. `None` for models that do not need it.
+    stuck_retry: Option<RunOptions>,
     languages: Vec<String>,
     applied_language_hint: Option<String>,
     output_was_translated: bool,
@@ -1383,11 +1386,27 @@ fn run_setup(info: &LoadedInfo, settings: &AppSettings, validated_language: &str
     );
 
     RunSetup {
+        stuck_retry: stuck_retry_options(&info.arch, &run_options),
         run_options,
         languages,
         applied_language_hint,
         output_was_translated,
     }
+}
+
+/// Whisper may get stuck writing "..." instead of the words, which its own
+/// temperature fallback does not notice. Starting from a higher temperature
+/// gets it out: measured on such chunks, 0.6 always found the words, 0.2 and
+/// 0.4 not always. The seed makes the result reproducible.
+fn stuck_retry_options(arch: &str, run_options: &RunOptions) -> Option<RunOptions> {
+    arch.eq_ignore_ascii_case("whisper").then(|| RunOptions {
+        family: Some(RunExtension::Whisper(WhisperRunOptions {
+            temperature: Some(0.6),
+            seed: Some(1),
+            ..Default::default()
+        })),
+        ..run_options.clone()
+    })
 }
 
 /// Whether a model of architecture `arch` ignores the language it is given:
